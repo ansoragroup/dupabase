@@ -13,6 +13,7 @@ permissions:
 jobs:
   dependencies:
     name: Dependency advisories
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'ansoragroup/dupabase'
     runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 15
     steps:
@@ -43,7 +44,7 @@ jobs:
 
   dependency-review:
     name: Review dependency changes
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'ansoragroup/dupabase'
     runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 10
     steps:
@@ -57,6 +58,7 @@ jobs:
 
   codeql:
     name: CodeQL (${{ matrix.language }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'ansoragroup/dupabase'
     runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 25
     permissions:
@@ -94,6 +96,7 @@ jobs:
 
   container:
     name: Production image advisories
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'ansoragroup/dupabase'
     runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 25
     permissions:

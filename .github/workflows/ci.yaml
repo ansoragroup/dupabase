@@ -11,6 +11,7 @@ permissions:
 jobs:
   backend:
     name: PostgreSQL ${{ matrix.postgres }} compatibility
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'ansoragroup/dupabase'
     runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 20
     strategy:
@@ -46,6 +47,7 @@ jobs:
 
   dashboard:
     name: Dashboard compatibility
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'ansoragroup/dupabase'
     runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 15
     steps:
@@ -71,6 +73,7 @@ jobs:
 
   runtime:
     name: SDK, backup, major upgrade and performance contracts
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'ansoragroup/dupabase'
     runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 30
     steps:
