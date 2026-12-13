@@ -1,10 +1,10 @@
 {
   "module": "golang.org/x/crypto",
-  "version": "v0.57.0",
-  "sourceCommit": "3f62bf119e84c6e35e8518a2958089ade622d1a3",
-  "moduleSum": "h1:3ZVCjf8Ggz7zneR/EHRVx68Ctf+2pmIMP2UFhh9cC6M=",
-  "goModSum": "h1:Fdz0i5U6CoizGwLda9DttjSk6qlZo25zYNtR+ycvuZA=",
-  "source": "https://github.com/golang/crypto/tree/v0.57.0",
+  "version": "v0.61.0",
+  "sourceCommit": "f33c338f61b1cad377791ecdce4b6579c668a2cc",
+  "moduleSum": "h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=",
+  "goModSum": "h1:TGXmdml0XUWQoOrnHpTCpkjJrNiVRC+uPNmK7V7E5Zs=",
+  "source": "https://github.com/golang/crypto/tree/v0.61.0",
   "onlySourceModification": "bcrypt blowfish import redirected to the internal copied package",
   "files": {
     "LICENSE": {

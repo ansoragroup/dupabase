@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
+  SET password_encryption = 'scram-sha-256';
+
+  DO \$\$
+  BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'anon') THEN
+      CREATE ROLE anon NOLOGIN;
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'authenticated') THEN
+      CREATE ROLE authenticated NOLOGIN;
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'service_role') THEN
+      CREATE ROLE service_role NOLOGIN BYPASSRLS;
+    END IF;
+  END \$\$;
+
+  CREATE ROLE dupabase_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD '${DUPABASE_MIGRATOR_PASSWORD}';
+  CREATE ROLE dupabase_app LOGIN NOSUPERUSER CREATEDB CREATEROLE NOBYPASSRLS NOREPLICATION CONNECTION LIMIT 100 PASSWORD '${DUPABASE_APP_PASSWORD}';
+  ALTER ROLE dupabase_app SET createrole_self_grant = 'set, inherit';
+
+  ALTER DATABASE ${POSTGRES_DB} OWNER TO dupabase_migrator;
+  REVOKE ALL ON DATABASE ${POSTGRES_DB} FROM PUBLIC;
+  GRANT CONNECT, TEMPORARY ON DATABASE ${POSTGRES_DB} TO dupabase_migrator;
+  GRANT CONNECT, CREATE, TEMPORARY ON DATABASE ${POSTGRES_DB} TO dupabase_app;
+
+  GRANT anon TO dupabase_app WITH ADMIN OPTION;
+  GRANT authenticated TO dupabase_app WITH ADMIN OPTION;
+
+  CREATE SCHEMA IF NOT EXISTS platform AUTHORIZATION dupabase_migrator;
+  GRANT USAGE ON SCHEMA platform TO dupabase_app;
+
+  ALTER DEFAULT PRIVILEGES FOR ROLE dupabase_migrator IN SCHEMA platform
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dupabase_app;
+  ALTER DEFAULT PRIVILEGES FOR ROLE dupabase_migrator IN SCHEMA platform
+    GRANT USAGE, SELECT ON SEQUENCES TO dupabase_app;
+EOSQL

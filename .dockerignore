@@ -29,12 +29,11 @@ docker-compose*.yaml
 
 # Env files
 .env
-.env.production
-.env.local
-.env.*.local
-**/.env
-**/.env.*
-!**/.env.example
+.env.*
+.deploy/**/.env
+.deploy/**/.env.*
+!.env.example
+!.deploy/**/.env.example
 
 # Misc
 tmp/

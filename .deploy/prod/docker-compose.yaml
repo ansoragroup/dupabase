@@ -1,35 +1,129 @@
 services:
-  dupabase:
-    image: ghcr.io/ansoragroup/dupabase:prod-latest
-    container_name: dupabase
-    ports:
-      - "${DUPABASE_PORT:-3333}:3333"
+  dupabase-postgres:
+    image: postgres:17-alpine
+    container_name: dupabase-postgres
+    user: "70:70"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m,uid=70,gid=70"
+      - "/var/run/postgresql:rw,noexec,nosuid,size=16m,uid=70,gid=70"
     env_file:
-      - .env
+      - /run/stack-secrets/dupabase/prod/infra.env
     environment:
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - listen_addresses=*
+      - -c
+      - max_connections=250
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - log_connections=on
+      - -c
+      - log_disconnections=on
+      - -c
+      - log_statement=ddl
+    volumes:
+      - /var/lib/dupabase/pgdata:/var/lib/postgresql/data
+      - ./pg-init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-dupabase}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - dupabase_db
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+    restart: unless-stopped
+
+  dupabase-dashboard:
+    build:
+      context: ../..
+      dockerfile: .deploy/_shared/Dockerfile.dashboard
+    image: dupabase-dashboard:hardened
+    container_name: dupabase-dashboard
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=16m,uid=65532,gid=65532"
+    environment:
+      NODE_ENV: "production"
+      NEXT_TELEMETRY_DISABLED: "1"
+      HOSTNAME: "0.0.0.0"
+      PORT: "3000"
+    networks:
+      - dupabase_net
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+    restart: unless-stopped
+
+  dupabase-api:
+    build:
+      context: ../..
+      dockerfile: .deploy/_shared/Dockerfile
+    image: dupabase-api:hardened
+    container_name: dupabase-api
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=256m,uid=65532,gid=65532"
+    env_file:
+      - /run/stack-secrets/dupabase/prod/api.env
+    environment:
+      ENV: "production"
       PORT: "3333"
       HOST: "0.0.0.0"
-      SITE_URL: "${SITE_URL}"
-      DATABASE_URL: "${DATABASE_URL}"
-      PLATFORM_JWT_SECRET: "${PLATFORM_JWT_SECRET}"
+      DASHBOARD_URL: "http://dupabase-dashboard:3000"
+      TRUST_PROXY: "true"
+      TRUSTED_PROXIES: "127.0.0.1/8,10.240.20.0/24,172.16.0.0/12"
+      PLATFORM_TAILSCALE_ONLY: "true"
+      FORCE_HSTS: "true"
+      IMPORT_TEMP_DIR: "/tmp/imports"
       MAX_CONNECTIONS_PER_DB: "${MAX_CONNECTIONS_PER_DB:-10}"
       GLOBAL_MAX_CONNECTIONS: "${GLOBAL_MAX_CONNECTIONS:-200}"
       POOL_IDLE_TIMEOUT_SECONDS: "${POOL_IDLE_TIMEOUT_SECONDS:-300}"
       DEFAULT_ENABLE_SIGNUP: "${DEFAULT_ENABLE_SIGNUP:-true}"
       DEFAULT_AUTOCONFIRM: "${DEFAULT_AUTOCONFIRM:-false}"
       DEFAULT_PASSWORD_MIN_LENGTH: "${DEFAULT_PASSWORD_MIN_LENGTH:-8}"
-      ADMIN_EMAIL: "${ADMIN_EMAIL}"
-      ADMIN_PASSWORD: "${ADMIN_PASSWORD}"
-      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS}"
-      BACKUP_ENCRYPTION_KEY: "${BACKUP_ENCRYPTION_KEY:-}"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+    ports:
+      - "${DUPABASE_BIND_IP:-10.240.20.10}:3333:3333"
+    depends_on:
+      dupabase-postgres:
+        condition: service_healthy
+      dupabase-dashboard:
+        condition: service_started
     networks:
-      - ansora_network
+      - dupabase_net
+      - dupabase_db
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
     restart: unless-stopped
 
 networks:
-  ansora_network:
-    external: true
+  dupabase_net:
+    name: dupabase_net
+    driver: bridge
+  dupabase_db:
+    name: dupabase_db
+    driver: bridge
+    internal: true
