@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -106,5 +108,31 @@ func TestJSONLogger_RedactsKeysAndErrorStrings(t *testing.T) {
 	}
 	if parsed["email"] != "[REDACTED]" {
 		t.Fatalf("expected redacted email field, got %v", parsed["email"])
+	}
+}
+
+func TestRequestLogger_StripsNewlinesAndRedactsPath(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{
+		Level:       slog.LevelInfo,
+		ReplaceAttr: RedactAttr,
+	})))
+	defer slog.SetDefault(prev)
+
+	h := RequestLogger(func(*http.Request) string { return "100.64.0.1\r\n" })(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest("GET", "/rest/v1/users", nil)
+	req.URL.Path = "/rest/v1/user@example.com\nfake=1"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	out := strings.TrimSpace(buf.String())
+	if strings.Contains(out, "\n") || strings.Contains(out, "\r") {
+		t.Fatalf("expected single-line JSON log without injected newlines, got %q", out)
+	}
+	if strings.Contains(out, "user@example.com") {
+		t.Fatalf("expected email redacted in path, got %q", out)
 	}
 }

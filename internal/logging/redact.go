@@ -164,12 +164,15 @@ func RequestLogger(clientIPFn func(*http.Request) string) func(http.Handler) htt
 			if clientIPFn != nil {
 				clientIP = clientIPFn(r)
 			}
+			method := strings.ReplaceAll(strings.ReplaceAll(r.Method, "\n", ""), "\r", "")
+			safePath := strings.ReplaceAll(strings.ReplaceAll(RedactString(r.URL.Path), "\n", ""), "\r", "")
+			safeIP := strings.ReplaceAll(strings.ReplaceAll(clientIP, "\n", ""), "\r", "")
 			slog.Info("http_request",
-				"method", r.Method,
-				"path", RedactString(r.URL.Path),
+				"method", method,
+				"path", safePath,
 				"status", rec.status,
 				"duration_ms", time.Since(start).Milliseconds(),
-				"client_ip", clientIP,
+				"client_ip", safeIP,
 			)
 		})
 	}
