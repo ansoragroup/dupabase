@@ -54,8 +54,8 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool, migrations []Migrati
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(0x44555041)); err != nil {
 		return fmt.Errorf("lock migration batch: %w", err)
 	}
-	// Ensure platform schema exists before tracking migrations
-	if _, err := tx.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS platform`); err != nil {
+	// Ensure platform schema exists before tracking migrations (tolerating PG catalog races).
+	if _, err := tx.Exec(ctx, `DO $$ BEGIN CREATE SCHEMA IF NOT EXISTS platform; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;`); err != nil {
 		return fmt.Errorf("create platform schema: %w", err)
 	}
 

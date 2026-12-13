@@ -91,8 +91,9 @@ func TestPGWorkerEnvironmentPreservesTLSAndExcludesPlatformSecrets(t *testing.T)
 	t.Setenv("PLATFORM_JWT_SECRET", "test-only-platform-secret")
 	t.Setenv("DATABASE_URL", "test-only-operator-credential")
 	t.Setenv("ADMIN_PASSWORD", "test-only-admin-password")
+	t.Setenv("LD_LIBRARY_PATH", "/usr/local/lib/pgclient")
 	env := strings.Join(pgCommandEnv("postgresql://project:project-password@db.example/project?sslmode=verify-full&sslrootcert=%2Fcerts%2Fca.pem&sslcert=%2Fcerts%2Fclient.pem"), "\n")
-	for _, expected := range []string{"PGPASSWORD=project-password", "PGSSLMODE=verify-full", "PGSSLROOTCERT=/certs/ca.pem", "PGSSLCERT=/certs/client.pem"} {
+	for _, expected := range []string{"PGPASSWORD=project-password", "PGSSLMODE=verify-full", "PGSSLROOTCERT=/certs/ca.pem", "PGSSLCERT=/certs/client.pem", "LD_LIBRARY_PATH=/usr/local/lib/pgclient"} {
 		if !strings.Contains(env, expected) {
 			t.Errorf("missing TLS/connection parameter %s", expected)
 		}

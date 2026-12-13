@@ -12,7 +12,7 @@ import (
 // never the platform's JWT, operator database, admin or cloud secrets.
 func pgCommandEnv(dbURL string) []string {
 	var env []string
-	for _, key := range []string{"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"} {
+	for _, key := range []string{"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "LD_LIBRARY_PATH"} {
 		if value, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+value)
 		}
