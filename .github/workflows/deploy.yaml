@@ -54,10 +54,6 @@ jobs:
           set -eu
           API_TAG="dupabase:production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           DASH_TAG="dupabase-dashboard:production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          cleanup() {
-            docker rmi -f "$API_TAG" "$DASH_TAG" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
           docker build --file .deploy/_shared/Dockerfile --build-arg BUILD_REVISION="$GITHUB_SHA" --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$API_TAG" .
           docker build --file .deploy/_shared/Dockerfile.dashboard --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$DASH_TAG" .
           for img in "$API_TAG" "$DASH_TAG"; do
@@ -81,10 +77,6 @@ jobs:
           set -eu
           API_TAG="dupabase:production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           DASH_TAG="dupabase-dashboard:production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          cleanup() {
-            docker rmi -f "$API_TAG" "$DASH_TAG" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
           image="${REGISTRY}/${IMAGE_NAME}"
           docker tag "$API_TAG" "$image:prod-$GITHUB_SHA"
           docker tag "$API_TAG" "$image:prod-latest"
@@ -94,6 +86,13 @@ jobs:
           docker push "$image:prod-latest"
           docker push "$image:dashboard-$GITHUB_SHA"
           docker push "$image:dashboard-latest"
+
+      - name: Cleanup local candidate tags
+        if: always()
+        run: |
+          docker rmi -f \
+            "dupabase:production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            "dupabase-dashboard:production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null 2>&1 || true
 
   deploy:
     name: Deploy to vm-dupabase
