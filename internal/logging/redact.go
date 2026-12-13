@@ -118,13 +118,27 @@ func RedactString(s string) string {
 	if s == "" {
 		return s
 	}
-	s = dsnPattern.ReplaceAllString(s, "${1}[REDACTED]@")
-	s = jwtPattern.ReplaceAllString(s, "[REDACTED_JWT]")
-	s = bearerPattern.ReplaceAllString(s, "Bearer [REDACTED]")
-	s = baoTokenPattern.ReplaceAllString(s, "[REDACTED_BAO_TOKEN]")
-	s = emailPattern.ReplaceAllString(s, "[REDACTED_EMAIL]")
-	s = phonePattern.ReplaceAllString(s, "[REDACTED_PHONE]")
-	s = kvSecretPattern.ReplaceAllString(s, "${1}=[REDACTED]")
+	if strings.Contains(s, "://") {
+		s = dsnPattern.ReplaceAllString(s, "${1}[REDACTED]@")
+	}
+	if strings.Contains(s, "eyJ") {
+		s = jwtPattern.ReplaceAllString(s, "[REDACTED_JWT]")
+	}
+	if strings.Contains(s, "earer") || strings.Contains(s, "EARER") {
+		s = bearerPattern.ReplaceAllString(s, "Bearer [REDACTED]")
+	}
+	if strings.Contains(s, "hvs.") || strings.Contains(s, "hvb.") || strings.Contains(s, "hvr.") || strings.Contains(s, "s.") {
+		s = baoTokenPattern.ReplaceAllString(s, "[REDACTED_BAO_TOKEN]")
+	}
+	if strings.Contains(s, "@") {
+		s = emailPattern.ReplaceAllString(s, "[REDACTED_EMAIL]")
+	}
+	if strings.Contains(s, "+") {
+		s = phonePattern.ReplaceAllString(s, "[REDACTED_PHONE]")
+	}
+	if strings.ContainsAny(s, ":=") {
+		s = kvSecretPattern.ReplaceAllString(s, "${1}=[REDACTED]")
+	}
 	return s
 }
 
@@ -151,8 +165,8 @@ func (sr *statusRecorder) Unwrap() http.ResponseWriter {
 	return sr.ResponseWriter
 }
 
-// RequestLogger emits structured JSON access logs for every HTTP request while
-// ensuring headers, query strings with secrets, and PII are never leaked.
+// RequestLogger emits structured JSON access logs while keeping hot-path
+// 2xx/3xx /rest/v1/* and health checks at Debug level unless slow or errored.
 func RequestLogger(clientIPFn func(*http.Request) string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -160,18 +174,29 @@ func RequestLogger(clientIPFn func(*http.Request) string) func(http.Handler) htt
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(rec, r)
 
+			dur := time.Since(start)
+			path := r.URL.Path
+			level := slog.LevelInfo
+			if rec.status < http.StatusBadRequest && dur < 100*time.Millisecond &&
+				(strings.HasPrefix(path, "/rest/v1/") || path == "/health" || path == "/healthz") {
+				level = slog.LevelDebug
+			}
+			if !slog.Default().Enabled(r.Context(), level) {
+				return
+			}
+
 			clientIP := r.RemoteAddr
 			if clientIPFn != nil {
 				clientIP = clientIPFn(r)
 			}
 			method := strings.ReplaceAll(strings.ReplaceAll(r.Method, "\n", ""), "\r", "")
-			safePath := strings.ReplaceAll(strings.ReplaceAll(RedactString(r.URL.Path), "\n", ""), "\r", "")
+			safePath := strings.ReplaceAll(strings.ReplaceAll(RedactString(path), "\n", ""), "\r", "")
 			safeIP := strings.ReplaceAll(strings.ReplaceAll(clientIP, "\n", ""), "\r", "")
-			slog.Info("http_request",
+			slog.Log(r.Context(), level, "http_request",
 				"method", method,
 				"path", safePath,
 				"status", rec.status,
-				"duration_ms", time.Since(start).Milliseconds(),
+				"duration_ms", dur.Milliseconds(),
 				"client_ip", safeIP,
 			)
 		})

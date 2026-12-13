@@ -123,8 +123,8 @@ func TestRequestLogger_StripsNewlinesAndRedactsPath(t *testing.T) {
 	h := RequestLogger(func(*http.Request) string { return "100.64.0.1\r\n" })(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	req := httptest.NewRequest("GET", "/rest/v1/users", nil)
-	req.URL.Path = "/rest/v1/user@example.com\nfake=1"
+	req := httptest.NewRequest("GET", "/platform/users", nil)
+	req.URL.Path = "/platform/user@example.com\nfake=1"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
