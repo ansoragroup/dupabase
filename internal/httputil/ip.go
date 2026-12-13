@@ -23,6 +23,9 @@ func ExtractClientIP(r *http.Request, trustProxy bool) string {
 		}
 		cidrs := os.Getenv("TRUSTED_PROXY_CIDRS")
 		if cidrs == "" {
+			cidrs = os.Getenv("TRUSTED_PROXIES")
+		}
+		if cidrs == "" {
 			cidrs = "127.0.0.0/8,::1/128"
 		}
 		for _, raw := range strings.Split(cidrs, ",") {

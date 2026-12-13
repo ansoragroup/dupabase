@@ -4,6 +4,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+
+	dupaHTTP "github.com/ansoraGROUP/dupabase/internal/httputil"
 )
 
 var (
@@ -135,7 +137,7 @@ func TailscaleOnly(enabled, trustProxy, allowLoopback bool, trustedProxies []*ne
 
 			clientIP := ClientIP(r, trustProxy, trustedProxies)
 			if !IsTailscaleIP(clientIP) {
-				writeJSON(w, http.StatusForbidden, map[string]string{
+				dupaHTTP.WriteJSON(w, http.StatusForbidden, map[string]string{
 					"error": "platform management requires Tailscale VPN access",
 				})
 				return

@@ -5,19 +5,31 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
 
 type Config struct {
-	// Server
-	Port    int
-	Host    string
-	SiteURL string
+	// Environment
+	Env string
 
-	// Platform database (superuser connection)
-	DatabaseURL string
+	// Server
+	Port                  int
+	Host                  string
+	SiteURL               string
+	AllowedOrigins        string
+	TrustProxy            bool
+	TrustedProxies        string
+	PlatformTailscaleOnly bool
+	ForceHSTS             bool
+
+	// Platform database (least-privilege app role vs migration role)
+	DatabaseURL          string
+	MigrationDatabaseURL string
 
 	// Platform JWT
 	PlatformJWTSecret string
@@ -51,22 +63,72 @@ type Config struct {
 	AdminEmail    string
 	AdminPassword string
 
-	// Proxy
-	TrustProxy bool
+	// Proxy config field handled above in Server
 }
 
-func Load() (*Config, error) {
-	if err := godotenv.Load(); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("failed to load .env file", "error", err)
+// loadEnvFiles loads OpenBao tmpfs env files (SECRETS_DIR / ENV_FILE) if configured,
+// and falls back to .env only in non-production environments.
+func loadEnvFiles() error {
+	if envFile := strings.TrimSpace(os.Getenv("ENV_FILE")); envFile != "" {
+		if err := godotenv.Load(envFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("load ENV_FILE %s: %w", filepath.Base(envFile), err)
 		}
 	}
 
+	if secretsDir := strings.TrimSpace(os.Getenv("SECRETS_DIR")); secretsDir != "" {
+		entries, err := os.ReadDir(secretsDir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("read SECRETS_DIR: %w", err)
+			}
+		} else {
+			var files []string
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".env") {
+					files = append(files, filepath.Join(secretsDir, e.Name()))
+				}
+			}
+			sort.Strings(files)
+			for _, f := range files {
+				if err := godotenv.Load(f); err != nil {
+					return fmt.Errorf("load secret env %s: %w", filepath.Base(f), err)
+				}
+			}
+		}
+	}
+
+	if strings.ToLower(os.Getenv("ENV")) != "production" {
+		if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("failed to load .env file", "error", err)
+		}
+	}
+	return nil
+}
+
+func Load() (*Config, error) {
+	if err := loadEnvFiles(); err != nil {
+		return nil, err
+	}
+
+	env := strings.ToLower(getEnv("ENV", "development"))
+	isProd := env == "production"
+
+	dbURL := mustGetEnv("DATABASE_URL")
+	migURL := getEnv("MIGRATION_DATABASE_URL", dbURL)
+	trustedProxies := getEnv("TRUSTED_PROXY_CIDRS", getEnv("TRUSTED_PROXIES", ""))
+
 	cfg := &Config{
+		Env:                      env,
 		Port:                     getEnvInt("PORT", 3000),
 		Host:                     getEnv("HOST", "0.0.0.0"),
 		SiteURL:                  getEnv("SITE_URL", "http://localhost:3000"),
-		DatabaseURL:              mustGetEnv("DATABASE_URL"),
+		AllowedOrigins:           getEnv("ALLOWED_ORIGINS", ""),
+		TrustProxy:               getEnvBool("TRUST_PROXY", isProd),
+		TrustedProxies:           trustedProxies,
+		PlatformTailscaleOnly:    getEnvBool("PLATFORM_TAILSCALE_ONLY", isProd),
+		ForceHSTS:                getEnvBool("FORCE_HSTS", isProd),
+		DatabaseURL:              dbURL,
+		MigrationDatabaseURL:     migURL,
 		PlatformJWTSecret:        mustGetEnv("PLATFORM_JWT_SECRET"),
 		PlatformJWTExpiry:        getEnvInt("PLATFORM_JWT_EXPIRY", 86400),
 		MaxConnectionsPerDB:      getEnvInt("MAX_CONNECTIONS_PER_DB", 5),
@@ -83,7 +145,6 @@ func Load() (*Config, error) {
 		ImportTempDir:            getEnv("IMPORT_TEMP_DIR", "/tmp/imports"),
 		AdminEmail:               getEnv("ADMIN_EMAIL", ""),
 		AdminPassword:            getEnv("ADMIN_PASSWORD", ""),
-		TrustProxy:               getEnvBool("TRUST_PROXY", false),
 	}
 
 	if len(cfg.PlatformJWTSecret) < 32 {

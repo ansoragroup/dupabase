@@ -420,3 +420,56 @@ func TestIsAPIRoute(t *testing.T) {
 		})
 	}
 }
+
+func TestSecurityOptionsFromEnv(t *testing.T) {
+	t.Setenv("ENV", "production")
+	t.Setenv("PLATFORM_TAILSCALE_ONLY", "")
+	t.Setenv("FORCE_HSTS", "")
+	t.Setenv("TRUSTED_PROXY_CIDRS", "10.240.20.1/32")
+
+	sec := SecurityOptionsFromEnv()
+	if !sec.PlatformTailscaleOnly || !sec.ForceHSTS {
+		t.Fatalf("expected production security defaults enabled: %+v", sec)
+	}
+	if sec.TrustedProxies != "10.240.20.1/32" {
+		t.Fatalf("unexpected TrustedProxies: %q", sec.TrustedProxies)
+	}
+}
+
+func TestServer_TailscaleGate_BlocksPublicAllowsTailscale(t *testing.T) {
+	srv := NewWithSecurity(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, 10, "/tmp", true, SecurityOptions{
+		Env:                   "production",
+		TrustedProxies:        "127.0.0.1/32,10.240.20.0/24",
+		PlatformTailscaleOnly: true,
+		ForceHSTS:             true,
+	})
+	defer srv.Stop()
+
+	handler := srv.Handler()
+
+	// Public WAN client IP via trusted proxy must receive 403 on /platform/*
+	wanReq := httptest.NewRequest("GET", "/platform/auth/registration-mode", nil)
+	wanReq.RemoteAddr = "10.240.20.1:44444"
+	wanReq.Header.Set("X-Real-IP", "203.0.113.10")
+	wanRec := httptest.NewRecorder()
+	handler.ServeHTTP(wanRec, wanReq)
+	if wanRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for public IP on /platform/*, got %d", wanRec.Code)
+	}
+	if wanRec.Header().Get("Cross-Origin-Opener-Policy") != "same-origin" {
+		t.Fatalf("expected COOP same-origin header")
+	}
+	if wanRec.Header().Get("Strict-Transport-Security") == "" {
+		t.Fatalf("expected HSTS header when ForceHSTS=true")
+	}
+
+	// Tailscale CGNAT IP passes the gate (and fails DB ping or succeeds inside handler, NOT 403)
+	tsReq := httptest.NewRequest("POST", "/platform/auth/login", nil)
+	tsReq.RemoteAddr = "10.240.20.1:44444"
+	tsReq.Header.Set("X-Real-IP", "100.124.250.123")
+	tsRec := httptest.NewRecorder()
+	handler.ServeHTTP(tsRec, tsReq)
+	if tsRec.Code == http.StatusForbidden {
+		t.Fatalf("expected Tailscale IP to bypass gate (not 403), got 403")
+	}
+}

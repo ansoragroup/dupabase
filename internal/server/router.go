@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -22,10 +23,43 @@ import (
 	apiRest "github.com/ansoraGROUP/dupabase/internal/api/rest"
 	"github.com/ansoraGROUP/dupabase/internal/database"
 	dupaHTTP "github.com/ansoraGROUP/dupabase/internal/httputil"
+	"github.com/ansoraGROUP/dupabase/internal/logging"
 	"github.com/ansoraGROUP/dupabase/internal/middleware"
 	"github.com/ansoraGROUP/dupabase/internal/platform"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// SecurityOptions configures runtime transport, proxy, and Tailscale controls.
+type SecurityOptions struct {
+	Env                   string
+	TrustedProxies        string
+	PlatformTailscaleOnly bool
+	ForceHSTS             bool
+}
+
+// SecurityOptionsFromEnv derives SecurityOptions from process environment variables.
+func SecurityOptionsFromEnv() SecurityOptions {
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("ENV")))
+	isProd := env == "production"
+	trusted := os.Getenv("TRUSTED_PROXY_CIDRS")
+	if trusted == "" {
+		trusted = os.Getenv("TRUSTED_PROXIES")
+	}
+	return SecurityOptions{
+		Env:                   env,
+		TrustedProxies:        trusted,
+		PlatformTailscaleOnly: envBoolDefault("PLATFORM_TAILSCALE_ONLY", isProd),
+		ForceHSTS:             envBoolDefault("FORCE_HSTS", isProd),
+	}
+}
+
+func envBoolDefault(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	return v == "true" || v == "1"
+}
 
 type Server struct {
 	mux              *http.ServeMux
@@ -51,6 +85,9 @@ type Server struct {
 	importMaxBytes   int64
 	importTempDir    string
 	trustProxy       bool
+	trustedProxies   []*net.IPNet
+	forceHSTS        bool
+	tailscaleGate    func(http.Handler) http.Handler
 	dashboardProxy   http.Handler
 }
 
@@ -73,6 +110,30 @@ func New(
 	importTempDir string,
 	trustProxy bool,
 ) *Server {
+	return NewWithSecurity(authService, projectService, credService, auditService, backupService, importService, adminService, orgService, analyticsService, tableService, sqlService, authUserService, poolManager, platformDB, importMaxSizeMB, importTempDir, trustProxy, SecurityOptionsFromEnv())
+}
+
+func NewWithSecurity(
+	authService *platform.AuthService,
+	projectService *platform.ProjectService,
+	credService *platform.CredentialService,
+	auditService *platform.AuditService,
+	backupService *platform.BackupService,
+	importService *platform.ImportService,
+	adminService *platform.AdminService,
+	orgService *platform.OrgService,
+	analyticsService *platform.AnalyticsService,
+	tableService *platform.TableService,
+	sqlService *platform.SQLService,
+	authUserService *platform.AuthUserService,
+	poolManager *database.PoolManager,
+	platformDB *pgxpool.Pool,
+	importMaxSizeMB int,
+	importTempDir string,
+	trustProxy bool,
+	sec SecurityOptions,
+) *Server {
+	trustedProxies := middleware.ParseTrustedProxies(sec.TrustedProxies)
 	s := &Server{
 		mux:              http.NewServeMux(),
 		authService:      authService,
@@ -97,6 +158,9 @@ func New(
 		importMaxBytes:   int64(importMaxSizeMB) * 1024 * 1024,
 		importTempDir:    importTempDir,
 		trustProxy:       trustProxy,
+		trustedProxies:   trustedProxies,
+		forceHSTS:        sec.ForceHSTS,
+		tailscaleGate:    middleware.TailscaleOnly(sec.PlatformTailscaleOnly, trustProxy, false, trustedProxies),
 	}
 
 	// Set up dashboard reverse proxy if DASHBOARD_URL is configured
@@ -118,8 +182,15 @@ func New(
 	return s
 }
 
+func (s *Server) clientIPStr(r *http.Request) string {
+	if ip := middleware.ClientIP(r, s.trustProxy, s.trustedProxies); ip != nil {
+		return ip.String()
+	}
+	return r.RemoteAddr
+}
+
 func (s *Server) Handler() http.Handler {
-	return middleware.RequestID(securityHeaders(cors(s.mux), s.trustProxy))
+	return middleware.RequestID(logging.RequestLogger(s.clientIPStr)(securityHeadersWithHSTS(cors(s.mux), s.trustProxy, s.forceHSTS)))
 }
 
 // Stop releases resources held by the server (rate limiters, etc.).
@@ -130,24 +201,29 @@ func (s *Server) Stop() {
 
 // securityHeaders adds security headers to every response.
 func securityHeaders(next http.Handler, trustProxy bool) http.Handler {
+	return securityHeadersWithHSTS(next, trustProxy, false)
+}
+
+func securityHeadersWithHSTS(next http.Handler, trustProxy, forceHSTS bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-XSS-Protection", "1; mode=block")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 
-		// Use strict CSP for API routes, relaxed CSP for dashboard
+		// Use strict CSP for API routes, stricter CSP without unsafe-eval for dashboard
 		if isAPIRoute(r.URL.Path) {
 			w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		} else {
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net blob:; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' https://cdn.jsdelivr.net; worker-src 'self' blob:; frame-ancestors 'none'")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net blob:; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' https://cdn.jsdelivr.net; worker-src 'self' blob:; frame-ancestors 'none'")
 		}
 
 		// HSTS — enable in production behind TLS.
 		// Only trust X-Forwarded-Proto when trustProxy is set, since
 		// the header can be spoofed by untrusted clients.
-		isTLS := r.TLS != nil
+		isTLS := r.TLS != nil || forceHSTS
 		if !isTLS && trustProxy {
 			isTLS = r.Header.Get("X-Forwarded-Proto") == "https"
 		}
@@ -187,95 +263,95 @@ func (s *Server) registerRoutes() {
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "revision": BuildRevision})
 	})
 
-	// Platform auth (no auth required, rate-limited)
-	s.mux.Handle("POST /platform/auth/register", s.authLimiter.Middleware(maxBody(http.HandlerFunc(s.handlePlatformRegister), 1<<20)))
-	s.mux.Handle("POST /platform/auth/login", s.authLimiter.Middleware(maxBody(http.HandlerFunc(s.handlePlatformLogin), 1<<20)))
+	// Platform auth (no auth required, rate-limited, Tailscale-gated when enabled)
+	s.mux.Handle("POST /platform/auth/register", s.tailscaleGate(s.authLimiter.Middleware(maxBody(http.HandlerFunc(s.handlePlatformRegister), 1<<20))))
+	s.mux.Handle("POST /platform/auth/login", s.tailscaleGate(s.authLimiter.Middleware(maxBody(http.HandlerFunc(s.handlePlatformLogin), 1<<20))))
 
-	// Platform endpoints (require platform JWT)
-	s.mux.Handle("GET /platform/auth/me", s.platformAuth.Middleware(http.HandlerFunc(s.handlePlatformMe)))
-	s.mux.Handle("GET /platform/projects", s.platformAuth.Middleware(http.HandlerFunc(s.handleListProjects)))
-	s.mux.Handle("GET /platform/projects/{id}", s.platformAuth.Middleware(http.HandlerFunc(s.handleGetProject)))
-	s.mux.Handle("POST /platform/projects", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleCreateProject), 1<<20)))
-	s.mux.Handle("DELETE /platform/projects/{id}", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleDeleteProject), 1<<20)))
-	s.mux.Handle("PUT /platform/auth/password", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleChangePassword), 1<<20)))
-	s.mux.Handle("PATCH /platform/projects/{id}/settings", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleUpdateProjectSettings), 1<<20)))
-	s.mux.Handle("POST /platform/credentials/reveal", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleRevealCredentials), 1<<20)))
-	s.mux.Handle("POST /platform/projects/{id}/rotate-keys", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleRotateAPIKeys), 1<<20)))
+	// Platform endpoints (require platform JWT, Tailscale-gated when enabled)
+	s.mux.Handle("GET /platform/auth/me", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handlePlatformMe))))
+	s.mux.Handle("GET /platform/projects", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleListProjects))))
+	s.mux.Handle("GET /platform/projects/{id}", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleGetProject))))
+	s.mux.Handle("POST /platform/projects", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleCreateProject), 1<<20))))
+	s.mux.Handle("DELETE /platform/projects/{id}", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleDeleteProject), 1<<20))))
+	s.mux.Handle("PUT /platform/auth/password", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleChangePassword), 1<<20))))
+	s.mux.Handle("PATCH /platform/projects/{id}/settings", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleUpdateProjectSettings), 1<<20))))
+	s.mux.Handle("POST /platform/credentials/reveal", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleRevealCredentials), 1<<20))))
+	s.mux.Handle("POST /platform/projects/{id}/rotate-keys", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleRotateAPIKeys), 1<<20))))
 
 	// Import endpoints (require platform JWT)
-	s.mux.Handle("POST /platform/projects/{id}/import", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleStartImport), s.importMaxBytes)))
-	s.mux.Handle("GET /platform/projects/{id}/import/{taskId}", s.platformAuth.Middleware(http.HandlerFunc(s.handleImportStatus)))
-	s.mux.Handle("GET /platform/projects/{id}/import/history", s.platformAuth.Middleware(http.HandlerFunc(s.handleImportHistory)))
-	s.mux.Handle("POST /platform/projects/{id}/import/{taskId}/cancel", s.platformAuth.Middleware(http.HandlerFunc(s.handleCancelImport)))
-	s.mux.Handle("POST /platform/projects/{id}/import/analyze", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleAnalyzeDump), s.importMaxBytes)))
+	s.mux.Handle("POST /platform/projects/{id}/import", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleStartImport), s.importMaxBytes))))
+	s.mux.Handle("GET /platform/projects/{id}/import/{taskId}", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleImportStatus))))
+	s.mux.Handle("GET /platform/projects/{id}/import/history", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleImportHistory))))
+	s.mux.Handle("POST /platform/projects/{id}/import/{taskId}/cancel", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleCancelImport))))
+	s.mux.Handle("POST /platform/projects/{id}/import/analyze", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleAnalyzeDump), s.importMaxBytes))))
 
 	// Backup endpoints (require platform JWT)
-	s.mux.Handle("POST /platform/backups/settings", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleSaveBackupSettings), 1<<20)))
-	s.mux.Handle("GET /platform/backups/settings", s.platformAuth.Middleware(http.HandlerFunc(s.handleGetBackupSettings)))
-	s.mux.Handle("GET /platform/backups/history", s.platformAuth.Middleware(http.HandlerFunc(s.handleGetBackupHistory)))
-	s.mux.Handle("POST /platform/backups/run", s.platformAuth.Middleware(http.HandlerFunc(s.handleRunBackupNow)))
-	s.mux.Handle("POST /platform/backups/test-connection", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleTestS3Connection), 1<<20)))
-	s.mux.Handle("PATCH /platform/backups/settings", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleToggleBackup), 1<<20)))
-	s.mux.Handle("POST /platform/backups/{historyId}/restore", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleRestoreBackup), 1<<20)))
+	s.mux.Handle("POST /platform/backups/settings", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleSaveBackupSettings), 1<<20))))
+	s.mux.Handle("GET /platform/backups/settings", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleGetBackupSettings))))
+	s.mux.Handle("GET /platform/backups/history", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleGetBackupHistory))))
+	s.mux.Handle("POST /platform/backups/run", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleRunBackupNow))))
+	s.mux.Handle("POST /platform/backups/test-connection", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleTestS3Connection), 1<<20))))
+	s.mux.Handle("PATCH /platform/backups/settings", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleToggleBackup), 1<<20))))
+	s.mux.Handle("POST /platform/backups/{historyId}/restore", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleRestoreBackup), 1<<20))))
 
 	// Export endpoint (require platform JWT + org developer role)
-	s.mux.Handle("GET /platform/projects/{id}/export", s.platformAuth.Middleware(http.HandlerFunc(s.handleExportDatabase)))
+	s.mux.Handle("GET /platform/projects/{id}/export", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleExportDatabase))))
 
 	// Public: registration mode (for frontend to check)
-	s.mux.HandleFunc("GET /platform/auth/registration-mode", s.handleRegistrationMode)
+	s.mux.Handle("GET /platform/auth/registration-mode", s.tailscaleGate(http.HandlerFunc(s.handleRegistrationMode)))
 
 	// Admin endpoints (require platform JWT + is_admin)
-	s.mux.Handle("GET /platform/admin/users", s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminListUsers))))
-	s.mux.Handle("DELETE /platform/admin/users/{id}", s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminDeleteUser))))
-	s.mux.Handle("GET /platform/admin/settings", s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminGetSettings))))
-	s.mux.Handle("PUT /platform/admin/settings", s.platformAuth.Middleware(s.adminOnly(maxBody(http.HandlerFunc(s.handleAdminUpdateSettings), 1<<20))))
-	s.mux.Handle("GET /platform/admin/invites", s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminListInvites))))
-	s.mux.Handle("POST /platform/admin/invites", s.platformAuth.Middleware(s.adminOnly(maxBody(http.HandlerFunc(s.handleAdminCreateInvite), 1<<20))))
-	s.mux.Handle("DELETE /platform/admin/invites/{id}", s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminDeleteInvite))))
+	s.mux.Handle("GET /platform/admin/users", s.tailscaleGate(s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminListUsers)))))
+	s.mux.Handle("DELETE /platform/admin/users/{id}", s.tailscaleGate(s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminDeleteUser)))))
+	s.mux.Handle("GET /platform/admin/settings", s.tailscaleGate(s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminGetSettings)))))
+	s.mux.Handle("PUT /platform/admin/settings", s.tailscaleGate(s.platformAuth.Middleware(s.adminOnly(maxBody(http.HandlerFunc(s.handleAdminUpdateSettings), 1<<20)))))
+	s.mux.Handle("GET /platform/admin/invites", s.tailscaleGate(s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminListInvites)))))
+	s.mux.Handle("POST /platform/admin/invites", s.tailscaleGate(s.platformAuth.Middleware(s.adminOnly(maxBody(http.HandlerFunc(s.handleAdminCreateInvite), 1<<20)))))
+	s.mux.Handle("DELETE /platform/admin/invites/{id}", s.tailscaleGate(s.platformAuth.Middleware(s.adminOnly(http.HandlerFunc(s.handleAdminDeleteInvite)))))
 
 	// Organization endpoints (require platform JWT)
-	s.mux.Handle("POST /platform/orgs", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleCreateOrg), 1<<20)))
-	s.mux.Handle("GET /platform/orgs", s.platformAuth.Middleware(http.HandlerFunc(s.handleListOrgs)))
-	s.mux.Handle("GET /platform/orgs/{id}", s.platformAuth.Middleware(http.HandlerFunc(s.handleGetOrg)))
-	s.mux.Handle("PATCH /platform/orgs/{id}", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleUpdateOrg), 1<<20)))
-	s.mux.Handle("DELETE /platform/orgs/{id}", s.platformAuth.Middleware(http.HandlerFunc(s.handleDeleteOrg)))
-	s.mux.Handle("GET /platform/orgs/{id}/members", s.platformAuth.Middleware(http.HandlerFunc(s.handleListOrgMembers)))
-	s.mux.Handle("POST /platform/orgs/{id}/invites", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleCreateOrgInvite), 1<<20)))
-	s.mux.Handle("POST /platform/orgs/invites/{token}/accept", s.platformAuth.Middleware(http.HandlerFunc(s.handleAcceptOrgInvite)))
-	s.mux.Handle("DELETE /platform/orgs/{id}/members/{uid}", s.platformAuth.Middleware(http.HandlerFunc(s.handleRemoveOrgMember)))
-	s.mux.Handle("PATCH /platform/orgs/{id}/members/{uid}", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleUpdateOrgMemberRole), 1<<20)))
-	s.mux.Handle("GET /platform/orgs/{id}/invites", s.platformAuth.Middleware(http.HandlerFunc(s.handleListOrgInvites)))
-	s.mux.Handle("DELETE /platform/orgs/{id}/invites/{iid}", s.platformAuth.Middleware(http.HandlerFunc(s.handleRevokeOrgInvite)))
-	s.mux.Handle("POST /platform/orgs/{id}/leave", s.platformAuth.Middleware(http.HandlerFunc(s.handleLeaveOrg)))
+	s.mux.Handle("POST /platform/orgs", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleCreateOrg), 1<<20))))
+	s.mux.Handle("GET /platform/orgs", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleListOrgs))))
+	s.mux.Handle("GET /platform/orgs/{id}", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleGetOrg))))
+	s.mux.Handle("PATCH /platform/orgs/{id}", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleUpdateOrg), 1<<20))))
+	s.mux.Handle("DELETE /platform/orgs/{id}", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleDeleteOrg))))
+	s.mux.Handle("GET /platform/orgs/{id}/members", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleListOrgMembers))))
+	s.mux.Handle("POST /platform/orgs/{id}/invites", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleCreateOrgInvite), 1<<20))))
+	s.mux.Handle("POST /platform/orgs/invites/{token}/accept", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleAcceptOrgInvite))))
+	s.mux.Handle("DELETE /platform/orgs/{id}/members/{uid}", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleRemoveOrgMember))))
+	s.mux.Handle("PATCH /platform/orgs/{id}/members/{uid}", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleUpdateOrgMemberRole), 1<<20))))
+	s.mux.Handle("GET /platform/orgs/{id}/invites", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleListOrgInvites))))
+	s.mux.Handle("DELETE /platform/orgs/{id}/invites/{iid}", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleRevokeOrgInvite))))
+	s.mux.Handle("POST /platform/orgs/{id}/leave", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleLeaveOrg))))
 
 	// Analytics endpoints (require platform JWT + org viewer role)
-	s.mux.Handle("GET /platform/projects/{id}/analytics/database", s.platformAuth.Middleware(http.HandlerFunc(s.handleDatabaseAnalytics)))
-	s.mux.Handle("GET /platform/projects/{id}/analytics/connections", s.platformAuth.Middleware(http.HandlerFunc(s.handleConnectionAnalytics)))
-	s.mux.Handle("GET /platform/projects/{id}/analytics/queries", s.platformAuth.Middleware(http.HandlerFunc(s.handleQueryAnalytics)))
-	s.mux.Handle("GET /platform/projects/{id}/analytics/auth", s.platformAuth.Middleware(http.HandlerFunc(s.handleAuthAnalytics)))
-	s.mux.Handle("GET /platform/projects/{id}/analytics/api-usage", s.platformAuth.Middleware(http.HandlerFunc(s.handleAPIUsageAnalytics)))
-	s.mux.Handle("GET /platform/projects/{id}/analytics/overview", s.platformAuth.Middleware(http.HandlerFunc(s.handleOverviewAnalytics)))
+	s.mux.Handle("GET /platform/projects/{id}/analytics/database", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleDatabaseAnalytics))))
+	s.mux.Handle("GET /platform/projects/{id}/analytics/connections", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleConnectionAnalytics))))
+	s.mux.Handle("GET /platform/projects/{id}/analytics/queries", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleQueryAnalytics))))
+	s.mux.Handle("GET /platform/projects/{id}/analytics/auth", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleAuthAnalytics))))
+	s.mux.Handle("GET /platform/projects/{id}/analytics/api-usage", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleAPIUsageAnalytics))))
+	s.mux.Handle("GET /platform/projects/{id}/analytics/overview", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleOverviewAnalytics))))
 
 	// Table browser endpoints (require platform JWT + org viewer role)
-	s.mux.Handle("GET /platform/projects/{id}/tables", s.platformAuth.Middleware(http.HandlerFunc(s.handleListTables)))
-	s.mux.Handle("GET /platform/projects/{id}/tables/{table}/columns", s.platformAuth.Middleware(http.HandlerFunc(s.handleGetTableColumns)))
-	s.mux.Handle("GET /platform/projects/{id}/tables/{table}/rows", s.platformAuth.Middleware(http.HandlerFunc(s.handleGetTableRows)))
-	s.mux.Handle("POST /platform/projects/{id}/tables/{table}/rows", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleInsertRow), 1<<20)))
-	s.mux.Handle("PATCH /platform/projects/{id}/tables/{table}/rows", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleUpdateRow), 1<<20)))
-	s.mux.Handle("DELETE /platform/projects/{id}/tables/{table}/rows", s.platformAuth.Middleware(http.HandlerFunc(s.handleDeleteRow)))
+	s.mux.Handle("GET /platform/projects/{id}/tables", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleListTables))))
+	s.mux.Handle("GET /platform/projects/{id}/tables/{table}/columns", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleGetTableColumns))))
+	s.mux.Handle("GET /platform/projects/{id}/tables/{table}/rows", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleGetTableRows))))
+	s.mux.Handle("POST /platform/projects/{id}/tables/{table}/rows", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleInsertRow), 1<<20))))
+	s.mux.Handle("PATCH /platform/projects/{id}/tables/{table}/rows", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleUpdateRow), 1<<20))))
+	s.mux.Handle("DELETE /platform/projects/{id}/tables/{table}/rows", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleDeleteRow))))
 
 	// SQL editor endpoint (require platform JWT + org developer role)
-	s.mux.Handle("POST /platform/projects/{id}/sql", s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleExecuteSQL), 1<<20)))
+	s.mux.Handle("POST /platform/projects/{id}/sql", s.tailscaleGate(s.platformAuth.Middleware(maxBody(http.HandlerFunc(s.handleExecuteSQL), 1<<20))))
 
 	// Auth user management endpoints (require platform JWT + org admin role)
-	s.mux.Handle("GET /platform/projects/{id}/auth/users", s.platformAuth.Middleware(http.HandlerFunc(s.handleListAuthUsers)))
-	s.mux.Handle("GET /platform/projects/{id}/auth/users/{uid}", s.platformAuth.Middleware(http.HandlerFunc(s.handleGetAuthUser)))
-	s.mux.Handle("DELETE /platform/projects/{id}/auth/users/{uid}", s.platformAuth.Middleware(http.HandlerFunc(s.handleDeleteAuthUser)))
-	s.mux.Handle("POST /platform/projects/{id}/auth/users/{uid}/ban", s.platformAuth.Middleware(http.HandlerFunc(s.handleBanAuthUser)))
-	s.mux.Handle("POST /platform/projects/{id}/auth/users/{uid}/unban", s.platformAuth.Middleware(http.HandlerFunc(s.handleUnbanAuthUser)))
+	s.mux.Handle("GET /platform/projects/{id}/auth/users", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleListAuthUsers))))
+	s.mux.Handle("GET /platform/projects/{id}/auth/users/{uid}", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleGetAuthUser))))
+	s.mux.Handle("DELETE /platform/projects/{id}/auth/users/{uid}", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleDeleteAuthUser))))
+	s.mux.Handle("POST /platform/projects/{id}/auth/users/{uid}/ban", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleBanAuthUser))))
+	s.mux.Handle("POST /platform/projects/{id}/auth/users/{uid}/unban", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleUnbanAuthUser))))
 
 	// Logs endpoint (require platform JWT + org viewer role)
-	s.mux.Handle("GET /platform/projects/{id}/logs", s.platformAuth.Middleware(http.HandlerFunc(s.handleProjectLogs)))
+	s.mux.Handle("GET /platform/projects/{id}/logs", s.tailscaleGate(s.platformAuth.Middleware(http.HandlerFunc(s.handleProjectLogs))))
 
 	// Supabase-compatible API (routed per-project via apikey JWT, rate-limited)
 	s.mux.Handle("POST /auth/v1/signup", s.authLimiter.Middleware(maxBody(s.projectRouter.Middleware(http.HandlerFunc(s.supabaseAuth.Signup)), 1<<20)))
@@ -1362,10 +1438,15 @@ func (s *Server) handleStartImport(w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
 
 	// Sanitize filename to prevent path traversal
-	header.Filename = filepath.Base(header.Filename)
+	safeBase := filepath.Base(header.Filename)
+	if safeBase == "." || safeBase == "/" || safeBase == "" {
+		dupaHTTP.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid file name"})
+		return
+	}
+	header.Filename = safeBase
 
 	// Validate file extension
-	ext := strings.ToLower(filepath.Ext(header.Filename))
+	ext := strings.ToLower(filepath.Ext(safeBase))
 	allowed := map[string]bool{".sql": true, ".dump": true, ".backup": true, ".tar": true}
 	if !allowed[ext] {
 		dupaHTTP.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported file type, use .sql, .dump, .backup, or .tar"})
@@ -1391,8 +1472,13 @@ func (s *Server) handleStartImport(w http.ResponseWriter, r *http.Request) {
 		dupaHTTP.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate unique ID"})
 		return
 	}
-	destName := fmt.Sprintf("%s_%s", hex.EncodeToString(randBytes), header.Filename)
+	destName := fmt.Sprintf("%s_%s", hex.EncodeToString(randBytes), safeBase)
 	destPath := filepath.Join(dir, destName)
+	cleanDir := filepath.Clean(dir) + string(os.PathSeparator)
+	if !strings.HasPrefix(filepath.Clean(destPath), cleanDir) {
+		dupaHTTP.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid file path"})
+		return
+	}
 
 	dest, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {

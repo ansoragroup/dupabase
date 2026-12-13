@@ -18,6 +18,7 @@ import (
 
 	"github.com/ansoraGROUP/dupabase/internal/cryptocompat/bcrypt"
 	"github.com/ansoraGROUP/dupabase/internal/database"
+	"github.com/ansoraGROUP/dupabase/internal/logging"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -1033,12 +1034,13 @@ func (s *BackupService) runSingleBackup(ctx context.Context, userID, projectID, 
 }
 
 func (s *BackupService) markBackupFailed(ctx context.Context, historyID int64, errMsg string) {
-	slog.Error("Backup failed", "history_id", historyID, "error", errMsg)
+	safeErr := logging.RedactString(errMsg)
+	slog.Error("Backup failed", "history_id", historyID, "error", safeErr)
 	if _, err := s.db.Exec(ctx, `
 		UPDATE platform.backup_history
 		SET status = 'failed', error_message = $1, completed_at = NOW()
 		WHERE id = $2
-	`, errMsg, historyID); err != nil {
+	`, safeErr, historyID); err != nil {
 		slog.Error("failed to update backup history", "error", err)
 	}
 }

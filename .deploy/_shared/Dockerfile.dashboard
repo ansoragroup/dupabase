@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+
+# Stage 1: Install dependencies
+FROM node:24-trixie-slim AS deps
+WORKDIR /app
+
+COPY dashboard/package.json dashboard/package-lock.json ./
+RUN npm ci --ignore-scripts
+
+# Stage 2: Build Next.js standalone (zero build-time secrets)
+FROM node:24-trixie-slim AS builder
+WORKDIR /app
+
+COPY --from=deps /app/node_modules ./node_modules
+COPY dashboard/ .
+
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV NEXT_PUBLIC_API_URL=""
+RUN npm run build
+
+# Stage 3: Distroless Debian 13 Node.js non-root runtime (UID 65532, zero shell)
+FROM gcr.io/distroless/nodejs24-debian13:nonroot
+
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV HOSTNAME=0.0.0.0
+ENV PORT=3000
+
+COPY --from=builder --chown=65532:65532 /app/.next/standalone ./
+COPY --from=builder --chown=65532:65532 /app/.next/static ./.next/static
+COPY --from=builder --chown=65532:65532 /app/public ./public
+
+USER 65532:65532
+
+EXPOSE 3000
+
+CMD ["server.js"]

@@ -2,56 +2,93 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
-	"log"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ansoraGROUP/dupabase/internal/api/auth"
 	"github.com/ansoraGROUP/dupabase/internal/config"
 	"github.com/ansoraGROUP/dupabase/internal/database"
+	"github.com/ansoraGROUP/dupabase/internal/logging"
 	"github.com/ansoraGROUP/dupabase/internal/platform"
 	"github.com/ansoraGROUP/dupabase/internal/server"
 )
 
-func main() {
-	if os.Getenv("LOG_FORMAT") == "json" {
-		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+func runHealthcheck() int {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "3333"
 	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/health")
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
+
+func main() {
+	healthcheck := flag.Bool("healthcheck", false, "run HTTP healthcheck and exit")
+	flag.Parse()
+	if *healthcheck {
+		os.Exit(runHealthcheck())
+	}
+
+	logLevel := slog.LevelInfo
+	if strings.EqualFold(os.Getenv("LOG_LEVEL"), "debug") {
+		logLevel = slog.LevelDebug
+	}
+	logging.Init(logLevel)
 
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
+		slog.Error("Failed to load config", "error", err)
+		os.Exit(1)
 	}
 
 	ctx := context.Background()
 
-	// Connect to platform database
+	// Run platform migrations using dedicated migration role if configured
+	slog.Info("Running platform migrations")
+	migPool, err := database.NewPlatformPool(ctx, cfg.MigrationDatabaseURL, 2, 1)
+	if err != nil {
+		slog.Error("Failed to connect migration database", "error", err)
+		os.Exit(1)
+	}
+	migCtx, migCancel := context.WithTimeout(ctx, 30*time.Second)
+	err = database.RunMigrations(migCtx, migPool, platformMigrations())
+	migCancel()
+	migPool.Close()
+	if err != nil {
+		slog.Error("Failed to run platform migrations", "error", err)
+		os.Exit(1)
+	}
+	slog.Info("Platform migrations complete")
+
+	// Connect to platform database using runtime role
 	slog.Info("Connecting to platform database")
 	platformPool, err := database.NewPlatformPool(ctx, cfg.DatabaseURL, int32(cfg.PlatformMaxConns), int32(cfg.PlatformMinConns))
 	if err != nil {
-		log.Fatalf("Failed to connect to platform database: %v", err)
+		slog.Error("Failed to connect to platform database", "error", err)
+		os.Exit(1)
 	}
 	slog.Info("Connected to platform database")
-
-	// Run platform migrations
-	slog.Info("Running platform migrations")
-	migCtx, migCancel := context.WithTimeout(ctx, 30*time.Second)
-	defer migCancel()
-	err = database.RunMigrations(migCtx, platformPool, platformMigrations())
-	if err != nil {
-		log.Fatalf("Failed to run platform migrations: %v", err)
-	}
-	slog.Info("Platform migrations complete")
 
 	// Initialize pool manager
 	poolManager, err := database.NewPoolManager(cfg, platformPool)
 	if err != nil {
-		log.Fatalf("Failed to create pool manager: %v", err)
+		slog.Error("Failed to create pool manager", "error", err)
+		os.Exit(1)
 	}
 
 	// Initialize services
@@ -80,11 +117,12 @@ func main() {
 
 	// Ensure admin user exists if ADMIN_EMAIL is set
 	if cfg.AdminEmail != "" {
-		slog.Info("Ensuring admin user exists", "email", cfg.AdminEmail)
+		slog.Info("Ensuring admin user exists")
 		if err := authService.EnsureAdmin(ctx, cfg.AdminEmail, cfg.AdminPassword); err != nil {
-			log.Fatalf("Failed to create admin user: %v", err)
+			slog.Error("Failed to create admin user", "error", err)
+			os.Exit(1)
 		}
-		slog.Info("Admin user ready", "email", cfg.AdminEmail)
+		slog.Info("Admin user ready")
 	}
 
 	// Start backup scheduler
@@ -92,7 +130,12 @@ func main() {
 	backupScheduler.Start()
 
 	// Create server
-	srv := server.New(authService, projectService, credService, auditService, backupService, importService, adminService, orgService, analyticsService, tableService, sqlService, authUserService, poolManager, platformPool, cfg.ImportMaxSizeMB, cfg.ImportTempDir, cfg.TrustProxy)
+	srv := server.NewWithSecurity(authService, projectService, credService, auditService, backupService, importService, adminService, orgService, analyticsService, tableService, sqlService, authUserService, poolManager, platformPool, cfg.ImportMaxSizeMB, cfg.ImportTempDir, cfg.TrustProxy, server.SecurityOptions{
+		Env:                   cfg.Env,
+		TrustedProxies:        cfg.TrustedProxies,
+		PlatformTailscaleOnly: cfg.PlatformTailscaleOnly,
+		ForceHSTS:             cfg.ForceHSTS,
+	})
 
 	httpServer := &http.Server{
 		Addr:         fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
@@ -126,7 +169,8 @@ func main() {
 	slog.Info("Server started", "host", cfg.Host, "port", cfg.Port)
 
 	if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {
-		log.Fatalf("Server error: %v", err)
+		slog.Error("Server error", "error", err)
+		os.Exit(1)
 	}
 }
 

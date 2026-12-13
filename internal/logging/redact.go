@@ -147,6 +147,10 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
 // RequestLogger emits structured JSON access logs for every HTTP request while
 // ensuring headers, query strings with secrets, and PII are never leaked.
 func RequestLogger(clientIPFn func(*http.Request) string) func(http.Handler) http.Handler {

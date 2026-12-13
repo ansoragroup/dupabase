@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ansoraGROUP/dupabase/internal/database"
+	"github.com/ansoraGROUP/dupabase/internal/logging"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -627,14 +628,15 @@ func (s *ImportService) importPlainSQL(ctx context.Context, taskID int64, dbURL,
 }
 
 func (s *ImportService) markImportFailed(ctx context.Context, taskID int64, errMsg string) {
-	slog.Error("Import failed", "task_id", taskID, "error", errMsg)
+	safeErr := logging.RedactString(errMsg)
+	slog.Error("Import failed", "task_id", taskID, "error", safeErr)
 	updateCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, err := s.db.Exec(updateCtx, `
 		UPDATE platform.import_tasks
 		SET status = 'failed', error_message = $1, completed_at = NOW()
 		WHERE id = $2 AND status = 'running'
-	`, errMsg, taskID)
+	`, safeErr, taskID)
 	if err != nil {
 		slog.Error("record failed import", "task_id", taskID, "error", err)
 	}

@@ -317,3 +317,53 @@ func TestConfig_StructFields(t *testing.T) {
 		t.Error("unexpected PoolIdleTimeout")
 	}
 }
+
+func TestLoad_SecretsDir_LoadsSortedEnvFiles(t *testing.T) {
+	dir := t.TempDir()
+	dbFile := dir + "/01-db.env"
+	apiFile := dir + "/02-api.env"
+
+	if err := os.WriteFile(dbFile, []byte("DATABASE_URL=postgresql://app:pw@db:5432/dupabase\nMIGRATION_DATABASE_URL=postgresql://mig:pw@db:5432/dupabase\n"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(apiFile, []byte("PLATFORM_JWT_SECRET=0123456789abcdef0123456789abcdef\nENV=production\n"), 0400); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("SECRETS_DIR", dir)
+	prevDB, hadDB := os.LookupEnv("DATABASE_URL")
+	prevMig, hadMig := os.LookupEnv("MIGRATION_DATABASE_URL")
+	prevJWT, hadJWT := os.LookupEnv("PLATFORM_JWT_SECRET")
+	prevEnv, hadEnv := os.LookupEnv("ENV")
+	os.Unsetenv("DATABASE_URL")
+	os.Unsetenv("MIGRATION_DATABASE_URL")
+	os.Unsetenv("PLATFORM_JWT_SECRET")
+	os.Unsetenv("ENV")
+	defer func() {
+		restore := func(k, v string, ok bool) {
+			if ok {
+				os.Setenv(k, v)
+			} else {
+				os.Unsetenv(k)
+			}
+		}
+		restore("DATABASE_URL", prevDB, hadDB)
+		restore("MIGRATION_DATABASE_URL", prevMig, hadMig)
+		restore("PLATFORM_JWT_SECRET", prevJWT, hadJWT)
+		restore("ENV", prevEnv, hadEnv)
+	}()
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load with SECRETS_DIR failed: %v", err)
+	}
+	if cfg.Env != "production" {
+		t.Fatalf("expected ENV=production, got %q", cfg.Env)
+	}
+	if !cfg.PlatformTailscaleOnly || !cfg.TrustProxy || !cfg.ForceHSTS {
+		t.Fatalf("expected production defaults enabled: %+v", cfg)
+	}
+	if cfg.MigrationDatabaseURL != "postgresql://mig:pw@db:5432/dupabase" {
+		t.Fatalf("unexpected MigrationDatabaseURL: %q", cfg.MigrationDatabaseURL)
+	}
+}
