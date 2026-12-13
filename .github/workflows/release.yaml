@@ -46,6 +46,11 @@ jobs:
             echo 'This release already exists; published versions are immutable.'
             exit 1
           fi
+      - name: Isolate Docker config per job
+        run: |
+          install -d -m 700 "${RUNNER_TEMP}/docker-config"
+          echo "DOCKER_CONFIG=${RUNNER_TEMP}/docker-config" >> "${GITHUB_ENV}"
+
       - name: Build, scan, and generate SBOM
         run: |
           set -eu
