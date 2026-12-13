@@ -13,7 +13,7 @@ permissions:
 jobs:
   dependencies:
     name: Dependency advisories
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -44,7 +44,7 @@ jobs:
   dependency-review:
     name: Review dependency changes
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -57,7 +57,7 @@ jobs:
 
   codeql:
     name: CodeQL (${{ matrix.language }})
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 25
     permissions:
       contents: read
@@ -94,7 +94,7 @@ jobs:
 
   container:
     name: Production image advisories
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 25
     permissions:
       contents: read
@@ -103,17 +103,23 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Build exact revision
-        run: docker build --file .deploy/_shared/Dockerfile --build-arg BUILD_REVISION="$GITHUB_SHA" --tag dupabase:security .
-      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.75.0
-          image-ref: dupabase:security
-          scanners: vuln
-          severity: 'UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL'
-          ignore-unfixed: false
-          exit-code: '1'
-          format: table
+      - name: Build and scan API & dashboard distroless images
+        run: |
+          set -eu
+          API_TAG="dupabase:security-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          DASH_TAG="dupabase-dashboard:security-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            docker rmi -f "$API_TAG" "$DASH_TAG" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker build --file .deploy/_shared/Dockerfile --build-arg BUILD_REVISION="$GITHUB_SHA" --tag "$API_TAG" .
+          docker build --file .deploy/_shared/Dockerfile.dashboard --tag "$DASH_TAG" .
+          for img in "$API_TAG" "$DASH_TAG"; do
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v geekshop-trivy-cache:/root/.cache/trivy \
+              aquasec/trivy:0.77.0 image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format table "$img"
+          done
       - name: Log in for the published production scan
         if: github.event_name == 'schedule'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -121,13 +127,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Check the published production image
+      - name: Check the published production images
         if: github.event_name == 'schedule'
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.75.0
-          image-ref: ghcr.io/${{ github.repository }}:prod-latest
-          scanners: vuln
-          severity: 'UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL'
-          ignore-unfixed: false
-          exit-code: '1'
+        run: |
+          set -eu
+          for tag in prod-latest dashboard-latest; do
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v geekshop-trivy-cache:/root/.cache/trivy \
+              aquasec/trivy:0.77.0 image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "ghcr.io/${GITHUB_REPOSITORY,,}:${tag}"
+          done

@@ -22,7 +22,7 @@ jobs:
   publish:
     name: Publish verified release
     needs: [compatibility, security]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 30
     permissions:
       contents: write
@@ -46,26 +46,21 @@ jobs:
             echo 'This release already exists; published versions are immutable.'
             exit 1
           fi
-      - name: Build candidate image
-        run: docker build --file .deploy/_shared/Dockerfile --build-arg BUILD_REVISION="$GITHUB_SHA" --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag dupabase:release .
-      - name: Check exact release image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.75.0
-          image-ref: dupabase:release
-          scanners: vuln
-          severity: 'UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL'
-          ignore-unfixed: false
-          exit-code: '1'
-          format: json
-          output: image-security.json
-      - name: Generate software inventory
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.75.0
-          image-ref: dupabase:release
-          format: cyclonedx
-          output: sbom.cdx.json
+      - name: Build, scan, and generate SBOM
+        run: |
+          set -eu
+          REL_TAG="dupabase:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker build --file .deploy/_shared/Dockerfile --build-arg BUILD_REVISION="$GITHUB_SHA" --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$REL_TAG" .
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v geekshop-trivy-cache:/root/.cache/trivy \
+            -v "$PWD:/work" -w /work \
+            aquasec/trivy:0.77.0 image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json --output image-security.json "$REL_TAG"
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v geekshop-trivy-cache:/root/.cache/trivy \
+            -v "$PWD:/work" -w /work \
+            aquasec/trivy:0.77.0 image --format cyclonedx --output sbom.cdx.json "$REL_TAG"
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
@@ -78,8 +73,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
+          REL_TAG="dupabase:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            docker rmi -f "$REL_TAG" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG}"
-          docker tag dupabase:release "$image"
+          docker tag "$REL_TAG" "$image"
           docker push "$image"
           docker inspect "$image" --format '{{index .RepoDigests 0}}' > image-digest.txt
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \

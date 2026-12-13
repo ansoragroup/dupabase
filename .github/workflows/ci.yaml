@@ -11,7 +11,7 @@ permissions:
 jobs:
   backend:
     name: PostgreSQL ${{ matrix.postgres }} compatibility
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -25,7 +25,7 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: isolated-ci-fixture-password
         ports:
-          - 5432:5432
+          - 5432
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
           --health-interval 5s
@@ -38,7 +38,7 @@ jobs:
           go-version-file: go.mod
       - name: Backend checks
         env:
-          DUPABASE_TEST_DATABASE_URL: postgresql://postgres:isolated-ci-fixture-password@127.0.0.1:5432/dupabase_maintenance_ci?sslmode=disable
+          DUPABASE_TEST_DATABASE_URL: postgresql://postgres:isolated-ci-fixture-password@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/dupabase_maintenance_ci?sslmode=disable
         run: |
           go mod verify
           go vet ./cmd/... ./internal/...
@@ -46,7 +46,7 @@ jobs:
 
   dashboard:
     name: Dashboard compatibility
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -71,7 +71,7 @@ jobs:
 
   runtime:
     name: SDK, backup, major upgrade and performance contracts
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ansoragroup-shared]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -83,12 +83,18 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci --ignore-scripts
-      - name: Build candidate and baseline
+      - name: Build candidate and baseline and run compatibility matrix
         run: |
-          docker build --file .deploy/_shared/Dockerfile --build-arg BUILD_REVISION="$GITHUB_SHA" --tag dupabase:compatibility .
-          python3 tests/build_release_baseline.py
-      - name: Run complete PostgreSQL and SDK matrix
-        run: python3 tests/run_compatibility.py --image dupabase:compatibility --baseline-image dupabase:release-baseline --report compatibility-report.json
+          set -eu
+          CANDIDATE_TAG="dupabase:compatibility-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          BASELINE_TAG="dupabase:release-baseline-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            docker rmi -f "$CANDIDATE_TAG" "$BASELINE_TAG" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker build --file .deploy/_shared/Dockerfile --build-arg BUILD_REVISION="$GITHUB_SHA" --tag "$CANDIDATE_TAG" .
+          python3 tests/build_release_baseline.py --image "$BASELINE_TAG"
+          python3 tests/run_compatibility.py --image "$CANDIDATE_TAG" --baseline-image "$BASELINE_TAG" --report compatibility-report.json
       - name: Save compatibility and performance evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
