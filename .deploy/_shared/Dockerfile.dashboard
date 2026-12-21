@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1
 
 # Stage 1: Install dependencies
-FROM node:24-trixie-slim AS deps
+FROM node:25-trixie-slim AS deps
 WORKDIR /app
 
 COPY dashboard/package.json dashboard/package-lock.json ./
 RUN npm ci --ignore-scripts
 
 # Stage 2: Build Next.js standalone (zero build-time secrets)
-FROM node:24-trixie-slim AS builder
+FROM node:25-trixie-slim AS builder
 WORKDIR /app
 
 COPY --from=deps /app/node_modules ./node_modules
