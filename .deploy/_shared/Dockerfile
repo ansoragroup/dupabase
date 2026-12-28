@@ -17,9 +17,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -o /out/dupabase-server ./cmd/server
 
 # Stage 2: Extract patched PostgreSQL 16-18 client ELF binaries and non-libc shared libraries
-FROM postgres:16-trixie AS pg16
-FROM postgres:17-trixie AS pg17
-FROM postgres:18-trixie AS pg18
+FROM postgres:19-trixie AS pg16
+FROM postgres:19-trixie AS pg17
+FROM postgres:19-trixie AS pg18
 
 FROM debian:trixie-slim AS pg-client
 COPY --from=pg16 /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /usr/lib/postgresql/16/bin/psql /pg-out/usr/lib/postgresql/16/bin/
